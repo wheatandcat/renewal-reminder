@@ -1,9 +1,13 @@
 const PAGE_CACHE = 'pages-v1';
 
-self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+  event.waitUntil(appendLog('install'));
+});
 self.addEventListener('activate', (event) =>
   event.waitUntil(
     (async () => {
+      await appendLog('activate', { notifications: await notificationCount() });
       const keys = await caches.keys();
       await Promise.all(keys.filter((k) => k !== PAGE_CACHE).map((k) => caches.delete(k)));
       await self.clients.claim();
@@ -97,6 +101,44 @@ function readBadgeSnapshot() {
   return readKv(BADGE_KEY);
 }
 
+// issue #20 調査用: バッジ/通知に関わるイベントの履歴。src/lib/badge.ts の appendBadgeLog と揃えること
+const BADGE_LOG_KEY = 'badgeLog';
+const BADGE_LOG_MAX = 200;
+
+async function appendLog(event, detail = {}) {
+  try {
+    const db = await openBadgeDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(BADGE_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BADGE_STORE_NAME);
+      const get = store.get(BADGE_LOG_KEY);
+      get.onsuccess = () => {
+        const logs = Array.isArray(get.result) ? get.result : [];
+        logs.push({ at: new Date().toISOString(), src: 'sw', event, ...detail });
+        store.put(logs.slice(-BADGE_LOG_MAX), BADGE_LOG_KEY);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    });
+  } catch (err) {
+    console.error('badge log error:', err);
+  }
+}
+
+async function notificationCount() {
+  try {
+    return (await self.registration.getNotifications()).length;
+  } catch {
+    return -1;
+  }
+}
+
 /** 対象月が到来しているステップの未チェック件数(src/lib/badge.ts の pendingBadgeCount と同じ) */
 function pendingCount(sections) {
   const todayYm = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 7);
@@ -115,8 +157,10 @@ async function updateBadgeFromIdb() {
     } else {
       await self.navigator.clearAppBadge?.();
     }
+    await appendLog('push-badge', { count, snapshotAt: snapshot.updatedAt });
   } catch (err) {
     console.error('badge update error:', err);
+    await appendLog('push-badge-error', { error: String(err) });
   }
 }
 
@@ -172,6 +216,7 @@ async function keepBadgeNotification() {
     console.error('keep-alive notification error:', err);
   } finally {
     await writeKv(BADGE_DEBUG_KEY, log).catch(() => {});
+    await appendLog('keep-alive', log);
   }
 }
 
@@ -179,6 +224,7 @@ self.addEventListener('push', (event) => {
   const data = event.data ? event.data.json() : {};
   event.waitUntil(
     Promise.all([
+      appendLog('push', { title: data.title ?? null }),
       self.registration.showNotification(data.title ?? 'Reminder', {
         body: data.body ?? '',
         icon: '/icons/icon-192.png',
@@ -193,11 +239,17 @@ self.addEventListener('push', (event) => {
   );
 });
 
+// ユーザーがスワイプ等で通知を消した場合に飛ぶ(OSやChrome更新で消えた場合は飛ばない)
+self.addEventListener('notificationclose', (event) => {
+  event.waitUntil(appendLog('notificationclose', { title: event.notification.title }));
+});
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = event.notification.data?.url ?? '/';
   event.waitUntil(
     Promise.all([
+      appendLog('notificationclick', { title: event.notification.title }),
       self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
         const existing = clients.find((c) => c.url === url);
         return existing ? existing.focus() : self.clients.openWindow(url);

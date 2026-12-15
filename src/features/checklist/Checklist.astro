@@ -19,6 +19,9 @@ import PensionCopyPop from "./PensionCopyPop.astro";
   </div>
 
   <pre class="badge-debug hidden" id="badge-debug"></pre>
+  <button type="button" class="badge-note-btn hidden" id="badge-log-copy">
+    ログをコピー
+  </button>
 
   <div class="year-pill" id="prepare-year"></div>
 
@@ -428,6 +431,8 @@ import PensionCopyPop from "./PensionCopyPop.astro";
     countNotifications,
     keepBadgeNotificationIfNeeded,
     readBadgeSwLog,
+    appendBadgeLog,
+    readBadgeLog,
     todayYmJst,
     type BadgeSection,
   } from "../../lib/badge";
@@ -492,6 +497,7 @@ import PensionCopyPop from "./PensionCopyPop.astro";
   const badgeNoteTextEl = document.getElementById("badge-note-text")!;
   const badgePermissionBtn = document.getElementById("badge-permission-btn")!;
   const badgeDebugEl = document.getElementById("badge-debug")!;
+  const badgeLogCopyBtn = document.getElementById("badge-log-copy")!;
 
   const NOTE_TEXT = {
     denied: "アイコンにお知らせマーク（●）を付けるには、通知を許可してください。",
@@ -554,9 +560,19 @@ import PensionCopyPop from "./PensionCopyPop.astro";
     arrived: boolean;
   }) {
     badgeDebugEl.classList.toggle("hidden", !debugOn);
+    badgeLogCopyBtn.classList.toggle("hidden", !debugOn);
     if (!debugOn) return;
     const notifications = await countNotifications();
     const swLog = await readBadgeSwLog();
+    // issue #20 調査用: 新しい順に直近の履歴を出す
+    const history = (await readBadgeLog())
+      .slice(-40)
+      .reverse()
+      .map(({ at, src, event, ...rest }) => {
+        const jst = new Date(Date.parse(at) + 9 * 60 * 60 * 1000).toISOString().slice(5, 19);
+        const detail = Object.keys(rest).length ? ` ${JSON.stringify(rest)}` : "";
+        return `${jst} ${src} ${event}${detail}`;
+      });
     badgeDebugEl.textContent = [
       `standalone: ${isStandalone()}`,
       `Notification.permission: ${typeof Notification === "undefined" ? "なし" : Notification.permission}`,
@@ -571,8 +587,39 @@ import PensionCopyPop from "./PensionCopyPop.astro";
       `sw: ${swLog ? JSON.stringify(swLog) : "なし"}`,
       `sections: ${info.sections.map((s) => `${s.ym}:${s.remaining}`).join(", ")}`,
       `UA: ${navigator.userAgent}`,
+      `--- history(JST, 新しい順) ---`,
+      ...history,
     ].join("\n");
   }
+
+  badgeLogCopyBtn.addEventListener("click", async () => {
+    const text = JSON.stringify(await readBadgeLog(), null, 1);
+    try {
+      await navigator.clipboard.writeText(text);
+      badgeLogCopyBtn.textContent = "コピーしました";
+    } catch {
+      badgeLogCopyBtn.textContent = "コピーできませんでした";
+    }
+  });
+
+  // issue #20 調査用: 起動時点(=ドットが消えた後に開いた時点)の状態を残す。
+  // 通知数は貼り直し前に測るため、Androidで通知が外部要因で消えたかがわかる。
+  // UAはChrome/OSの更新を検出するため、前回起動時から変わったときだけ全文を残す
+  async function logBoot() {
+    const logs = await readBadgeLog();
+    const prevBoot = [...logs].reverse().find((l) => l.event === "boot");
+    const prevUa = [...logs].reverse().find((l) => typeof l.ua === "string")?.ua;
+    await appendBadgeLog("boot", {
+      notifications: await countNotifications(),
+      standalone: isStandalone(),
+      permission: typeof Notification === "undefined" ? "none" : Notification.permission,
+      swController: !!navigator.serviceWorker?.controller,
+      persisted: (await navigator.storage?.persisted?.().catch(() => null)) ?? null,
+      prevBootAt: prevBoot?.at ?? null,
+      ...(prevUa !== navigator.userAgent ? { ua: navigator.userAgent } : {}),
+    });
+  }
+
 
   const runSyncBadge = () =>
     syncBadge().catch((err) => console.error("syncBadge error:", err));
@@ -598,12 +645,22 @@ import PensionCopyPop from "./PensionCopyPop.astro";
     runSyncBadge();
   });
 
-  runSyncBadge();
+  logBoot()
+    .catch((err) => console.error("logBoot error:", err))
+    .finally(runSyncBadge);
 
   // 月をまたいだ後にアプリへ復帰した場合も判定し直す。
   // 逆にアプリを離れるときは、未チェックが残っていれば通知を貼り直してドットを維持する
   // (Androidは通知タップで通知が消えるため、そのままだとドットも消えてしまう)
   document.addEventListener("visibilitychange", () => {
+    countNotifications()
+      .then((notifications) =>
+        appendBadgeLog(`visibility-${document.visibilityState}`, {
+          notifications,
+          lastCount,
+        }),
+      )
+      .catch(() => {});
     if (document.visibilityState === "visible") {
       runSyncBadge();
       return;
@@ -613,7 +670,9 @@ import PensionCopyPop from "./PensionCopyPop.astro";
     );
   });
   window.addEventListener("pageshow", (e) => {
-    if (e.persisted) runSyncBadge();
+    if (!e.persisted) return;
+    appendBadgeLog("pageshow-persisted").catch(() => {});
+    runSyncBadge();
   });
 
   document

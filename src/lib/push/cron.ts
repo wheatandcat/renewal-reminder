@@ -40,6 +40,7 @@ export async function runDailyPushJob(env: Env) {
   )
     .bind(jstDate(RETRY_WINDOW_DAYS), todayJst())
     .all<DueRow>();
+  console.log(`daily push job: ${results.length} due`);
 
   for (const row of results) {
     const markSent = env.DB.prepare('UPDATE schedules SET sent_at = ? WHERE id = ?').bind(
@@ -52,6 +53,8 @@ export async function runDailyPushJob(env: Env) {
         row.type,
         env,
       );
+      // issue #20 調査用: 端末側の履歴(push受信)と突き合わせるため
+      console.log(`push ${delivered ? 'delivered' : 'gone'} for schedule ${row.schedule_id} (${row.type})`);
       if (delivered) {
         await markSent.run();
       } else {

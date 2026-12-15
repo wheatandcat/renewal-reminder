@@ -78,6 +78,57 @@ async function withStore(fn: (store: IDBObjectStore) => void): Promise<void> {
 	});
 }
 
+// issue #20 調査用: バッジ/通知に関わるイベントの履歴。public/sw.js の appendLog と揃えること
+const BADGE_LOG_KEY = 'badgeLog';
+const BADGE_LOG_MAX = 200;
+
+export type BadgeLogEntry = { at: string; src: 'page' | 'sw'; event: string; [key: string]: unknown };
+
+export async function appendBadgeLog(event: string, detail: Record<string, unknown> = {}): Promise<void> {
+	try {
+		const db = await openDb();
+		await new Promise<void>((resolve, reject) => {
+			const tx = db.transaction(STORE_NAME, 'readwrite');
+			const store = tx.objectStore(STORE_NAME);
+			const get = store.get(BADGE_LOG_KEY);
+			get.onsuccess = () => {
+				const logs: BadgeLogEntry[] = Array.isArray(get.result) ? get.result : [];
+				logs.push({ at: new Date().toISOString(), src: 'page', event, ...detail });
+				store.put(logs.slice(-BADGE_LOG_MAX), BADGE_LOG_KEY);
+			};
+			tx.oncomplete = () => {
+				db.close();
+				resolve();
+			};
+			tx.onerror = () => {
+				db.close();
+				reject(tx.error);
+			};
+		});
+	} catch (err) {
+		console.error('badge log error:', err);
+	}
+}
+
+export async function readBadgeLog(): Promise<BadgeLogEntry[]> {
+	try {
+		const db = await openDb();
+		return await new Promise<BadgeLogEntry[]>((resolve, reject) => {
+			const get = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(BADGE_LOG_KEY);
+			get.onsuccess = () => {
+				db.close();
+				resolve(Array.isArray(get.result) ? get.result : []);
+			};
+			get.onerror = () => {
+				db.close();
+				reject(get.error);
+			};
+		});
+	} catch {
+		return [];
+	}
+}
+
 export async function saveBadgeSnapshot(sections: BadgeSection[]): Promise<void> {
 	const snapshot: BadgeSnapshot = {
 		sections,
@@ -140,8 +191,10 @@ async function closeNotifications(): Promise<void> {
 		if (!registration) return;
 		const notifications = await registration.getNotifications();
 		for (const notification of notifications) notification.close();
+		await appendBadgeLog('close-notifications', { closed: notifications.length });
 	} catch (err) {
 		console.error('close notifications error:', err);
+		await appendBadgeLog('close-notifications-error', { error: String(err) });
 	}
 }
 
@@ -173,8 +226,12 @@ async function ensureBadgeNotification(): Promise<void> {
 			data: { url: '/checklist' },
 			tag: NOTIFICATION_TAG,
 		});
+		await appendBadgeLog('keep-alive', {
+			shown: (await registration.getNotifications({ tag: NOTIFICATION_TAG })).length,
+		});
 	} catch (err) {
 		console.error('keep-alive notification error:', err);
+		await appendBadgeLog('keep-alive-error', { error: String(err) });
 	}
 }
 
@@ -232,9 +289,11 @@ export async function applyBadge(
 		} else {
 			await navigator.clearAppBadge?.();
 		}
+		await appendBadgeLog(count > 0 ? 'set-badge' : 'clear-badge', { count });
 		return 'ok';
 	} catch (err) {
 		console.error('badge update error:', err);
+		await appendBadgeLog('badge-error', { count, error: String(err) });
 		return 'error';
 	}
 }
